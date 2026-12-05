@@ -1,6 +1,7 @@
 import {
   type CaptionDocument, type AnalysisReport, type SegmentAnalysis,
   type Span, type Finding, type Quantity, type Publication,
+  type PairAlternative, type PairStatus,
   contains, compareSpans, fail,
 } from './model.js';
 import { excerpt } from './text.js';
@@ -75,10 +76,26 @@ function evidenceRows(
   });
 }
 
+export interface AlternativeView {
+  id: string;
+  source: number[];
+  target: number[];
+  similarity: number;
+  sharedConcepts: string[];
+  sourceOnlyConcepts: string[];
+  targetOnlyConcepts: string[];
+  matchedQuantities: PairAlternative['evidence']['matchedQuantities'];
+}
+
 export interface ReviewPair {
+  id: string;
+  status: PairStatus;
+  reordered: boolean;
   source: EvidenceView[];
   target: EvidenceView[];
   score: number;
+  evidence: import('./model.js').AlignmentEvidence;
+  alternatives: AlternativeView[];
   findingIds: string[];
 }
 
@@ -87,20 +104,63 @@ function citedInGroup(spans: Span[], group: EvidenceView[]): boolean {
     row.start < span.end && span.start < row.end));
 }
 
+function alternativeView(alternative: PairAlternative): AlternativeView {
+  return {
+    id: alternative.id,
+    source: alternative.source,
+    target: alternative.target,
+    similarity: alternative.similarity,
+    sharedConcepts: alternative.evidence.sharedConcepts,
+    sourceOnlyConcepts: alternative.evidence.sourceOnlyConcepts,
+    targetOnlyConcepts: alternative.evidence.targetOnlyConcepts,
+    matchedQuantities: alternative.evidence.matchedQuantities,
+  };
+}
+
 function pairs(doc: CaptionDocument): ReviewPair[] {
   const { report, caption } = doc.revision;
   return report.alignment.pairs.map(pair => {
     const source = evidenceRows(caption.sourceText, report.source, pair.source, report.findings, 'source');
     const target = evidenceRows(caption.targetText, report.target, pair.target, report.findings, 'target');
     return {
+      id: pair.id,
+      status: pair.status,
+      reordered: pair.reordered,
       source,
       target,
       score: pair.similarity,
+      evidence: pair.evidence,
+      alternatives: pair.alternatives.map(alternativeView),
       findingIds: report.findings
         .filter(finding => citedInGroup(finding.source, source) || citedInGroup(finding.target, target))
         .map(finding => finding.id),
     };
   });
+}
+
+export interface PairLookup {
+  bySource: Record<number, string>;
+  byTarget: Record<number, string>;
+  pairs: ReviewPair[];
+}
+
+/**
+ * 从任意一侧的句段序号定位所属对应组。
+ * 相邻共同术语句、跨位置重排句和真正漏译（空映射）都能查到。
+ */
+export function pairLookup(doc: CaptionDocument): PairLookup {
+  const list = pairs(doc);
+  const bySource: Record<number, string> = {};
+  const byTarget: Record<number, string> = {};
+  for (const pair of list) {
+    for (const row of pair.source) {
+      bySource[row.sentenceIndex] = pair.id;
+    }
+    for (const row of pair.target) {
+      byTarget[row.sentenceIndex] = pair.id;
+    }
+  }
+  return { bySource, byTarget, pairs: list };
 }
 
 function evidenceText(text: string, spans: Span[]): string[] {
@@ -128,13 +188,16 @@ function quantityRows(report: AnalysisReport): {
 }
 
 export function reviewView(doc: CaptionDocument) {
+  const lookup = pairLookup(doc);
   return {
     documentId: doc.id,
     version: doc.revision.version,
     status: doc.status,
     fingerprint: doc.revision.report.fingerprint,
     glossaryVersion: doc.revision.report.glossaryVersion,
-    pairs: pairs(doc),
+    pairs: lookup.pairs,
+    lookup: { bySource: lookup.bySource, byTarget: lookup.byTarget },
+    confirmations: doc.revision.alignments,
     findings: doc.revision.report.findings.map(finding => findingDetail(doc, finding)),
     quantities: quantityRows(doc.revision.report),
     summary: summarize(doc.revision),

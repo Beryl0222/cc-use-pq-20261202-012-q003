@@ -86,16 +86,55 @@ export interface SegmentAnalysis {
   quantities: Quantity[];
 }
 
+export type PairStatus = 'confirmed' | 'proposed' | 'ambiguous' | 'unaligned';
+
+export interface QuantityEvidence {
+  kind: QuantityKind;
+  sourceText: string | null;
+  targetText: string | null;
+}
+
+export interface AlignmentEvidence {
+  sharedConcepts: string[];
+  sourceOnlyConcepts: string[];
+  targetOnlyConcepts: string[];
+  matchedQuantities: QuantityEvidence[];
+  sourceLength: number;
+  targetLength: number;
+  similarity: number;
+}
+
+export interface PairAlternative {
+  id: string;
+  source: number[];
+  target: number[];
+  similarity: number;
+  evidence: AlignmentEvidence;
+}
+
 export interface SegmentPair {
+  id: string;
   source: number[];
   target: number[];
   similarity: number;
   cost: number;
+  status: PairStatus;
+  reordered: boolean;
+  evidence: AlignmentEvidence;
+  alternatives: PairAlternative[];
 }
 
 export interface Alignment {
   pairs: SegmentPair[];
   score: number;
+}
+
+export interface AlignmentConfirmation {
+  source: number[];
+  target: number[];
+  reviewer: string;
+  reason: string;
+  at: string;
 }
 
 export type IssueCode =
@@ -109,6 +148,7 @@ export type IssueCode =
   | 'unaligned-source'
   | 'unaligned-target'
   | 'weak-alignment'
+  | 'ambiguous-alignment'
   | 'catalog-source-mismatch';
 
 export interface Finding {
@@ -152,6 +192,7 @@ export interface DraftRevision {
   report: AnalysisReport;
   createdAt: string;
   decisions: Decision[];
+  alignments: AlignmentConfirmation[];
 }
 
 export interface Publication {

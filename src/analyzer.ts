@@ -1,13 +1,13 @@
 import {
   type Caption, type Glossary, type CatalogEntry, type SegmentAnalysis,
   type Language, type AnalysisReport, type IssueCode, type Finding, type Span,
-  type Mention, type Quantity, type SegmentPair,
+  type Mention, type Quantity, type SegmentPair, type AlignmentConfirmation,
   contains, spanOf, fail, compareSpans, flatUnique,
 } from './model.js';
 import { TermMatcher, incompatiblePairs } from './glossary.js';
 import { segment } from './text.js';
 import { quantities, compareQuantities, equivalent } from './quantities.js';
-import { align } from './alignment.js';
+import { align, WEAK_SIMILARITY } from './alignment.js';
 import { digest } from './signature.js';
 
 interface FindingInput {
@@ -226,11 +226,22 @@ function checkAlignment(
   const right = pair.target.map(i => target.sentences[i]);
   if (!right.length) {
     result.add({ code: 'unaligned-source', severity: 'blocking',
-      message: '原文句段未匹配到译文', source: left });
-  } else if (!left.length) {
+      message: '原文句段未匹配到译文，可能存在漏译', source: left });
+    return;
+  }
+  if (!left.length) {
     result.add({ code: 'unaligned-target', severity: 'blocking',
-      message: '译文句段未匹配到原文', target: right });
-  } else if (pair.similarity < 0.55) {
+      message: '译文句段未匹配到原文，可能存在增译', target: right });
+    return;
+  }
+  if (pair.status === 'ambiguous') {
+    result.add({ code: 'ambiguous-alignment', severity: 'blocking',
+      message: '该组对应与其他候选争用相同句段且证据相近，需要复核人确认唯一对应',
+      source: left, target: right,
+      related: pair.alternatives.map(candidate => candidate.id) });
+    return;
+  }
+  if (pair.status !== 'confirmed' && pair.similarity < WEAK_SIMILARITY) {
     result.add({ code: 'weak-alignment', severity: 'warning',
       message: '句段缺少充分的术语和数量对应证据，需要人工确认',
       source: left, target: right });
@@ -246,14 +257,14 @@ export class Analyzer {
     this.catalog = new Map(catalog.map(item => [item.id, item]));
   }
 
-  analyze(caption: Caption): AnalysisReport {
+  analyze(caption: Caption, confirmations: AlignmentConfirmation[] = []): AnalysisReport {
     const product = this.catalog.get(caption.productId);
     if (!product) {
       fail('UNKNOWN_PRODUCT', '商品未登记: ' + caption.productId);
     }
     const source = scan(caption.sourceText, caption.sourceLanguage, this.matcher);
     const target = scan(caption.targetText, caption.targetLanguage, this.matcher);
-    const alignment = align(source, target);
+    const alignment = align(source, target, confirmations);
     const result = new Findings();
     checkAmbiguities(result, source, 'source');
     checkAmbiguities(result, target, 'target');
@@ -261,6 +272,10 @@ export class Analyzer {
     checkConflict(result, source, target, this.glossary);
     for (const pair of alignment.pairs) {
       checkAlignment(result, pair, source, target);
+      // 空映射侧已经以 unaligned-* 阻断问题上报，不再叠加术语/数量噪音。
+      if (!pair.source.length || !pair.target.length) {
+        continue;
+      }
       checkConcepts(result, group(source.mentions, source, pair.source),
         group(target.mentions, target, pair.target), product, this.glossary);
       checkQuantities(result, group(source.quantities, source, pair.source),
@@ -275,7 +290,7 @@ export class Analyzer {
       findings,
     };
     return {
-      fingerprint: digest({ caption, glossary: this.glossary, product, report }),
+      fingerprint: digest({ caption, glossary: this.glossary, product, report, confirmations }),
       ...report,
     };
   }

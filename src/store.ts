@@ -63,6 +63,7 @@ function isInteger(value: unknown): value is number {
 function assertRevision(revision: DraftRevision): void {
   if (!revision || !isInteger(revision.version) || revision.version === 0 ||
     !revision.caption || !revision.report || !Array.isArray(revision.decisions) ||
+    !Array.isArray(revision.alignments) ||
     typeof revision.report.fingerprint !== 'string' || !Array.isArray(revision.report.findings)) {
     fail('CORRUPT_STATE', '保存的文案版本结构无效');
   }
@@ -73,6 +74,39 @@ function assertRevision(revision: DraftRevision): void {
       fail('CORRUPT_STATE', '复核记录未对应唯一问题');
     }
     decisions.add(decision.findingId);
+  }
+  const sourceCount = revision.report.source.sentences.length;
+  const targetCount = revision.report.target.sentences.length;
+  const usedSource = new Set<number>();
+  const usedTarget = new Set<number>();
+  const confirmed = new Set<string>();
+  for (const pair of revision.report.alignment.pairs) {
+    if (pair.status === 'confirmed') {
+      confirmed.add(pair.id);
+    }
+  }
+  for (const alignment of revision.alignments) {
+    if (!Array.isArray(alignment.source) || !Array.isArray(alignment.target) ||
+        !alignment.source.length || !alignment.target.length ||
+        typeof alignment.reviewer !== 'string' || typeof alignment.reason !== 'string') {
+      fail('CORRUPT_STATE', '人工对齐确认结构无效');
+    }
+    const id = 's' + alignment.source.join('-') + '/t' + alignment.target.join('-');
+    if (!confirmed.has(id)) {
+      fail('CORRUPT_STATE', '人工确认未对应到报告中的确认组: ' + id);
+    }
+    for (const index of alignment.source) {
+      if (!isInteger(index) || index >= sourceCount || usedSource.has(index)) {
+        fail('CORRUPT_STATE', '人工确认重复消费或越界引用原文句段');
+      }
+      usedSource.add(index);
+    }
+    for (const index of alignment.target) {
+      if (!isInteger(index) || index >= targetCount || usedTarget.has(index)) {
+        fail('CORRUPT_STATE', '人工确认重复消费或越界引用译文句段');
+      }
+      usedTarget.add(index);
+    }
   }
 }
 

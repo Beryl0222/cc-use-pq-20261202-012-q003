@@ -4,10 +4,10 @@ import { tmpdir } from 'node:os';
 import assert from 'node:assert/strict';
 import { Analyzer } from './analyzer.js';
 import { parseCaption, parseCatalog, parseGlossary } from './glossary.js';
-import { DomainError, asRecord, asText, fail } from './model.js';
+import { DomainError, fail } from './model.js';
 import { Store } from './store.js';
 import { Workflow } from './workflow.js';
-import { reviewView, inventory, publicationIndex, exportPublications } from './review-view.js';
+import { reviewView, pairLookup, inventory, publicationIndex, exportPublications } from './review-view.js';
 
 function read(path: string): unknown {
   return JSON.parse(readFileSync(resolve(path), 'utf8'));
@@ -57,6 +57,27 @@ function numberArg(args: Arguments, name: string): number {
   return number;
 }
 
+function indexListArg(args: Arguments, name: string): number[] {
+  const value = take(args, name);
+  const parts = value.split(',').map(item => item.trim());
+  if (!parts.length || parts.some(item => !/^\d+$/.test(item))) {
+    fail('INVALID_ARGUMENT', '--' + name + ' 必须是逗号分隔的非负整数序号');
+  }
+  const indices = parts.map(Number);
+  if (indices.some(number => !Number.isSafeInteger(number))) {
+    fail('INVALID_ARGUMENT', '--' + name + ' 序号超出安全整数范围');
+  }
+  return indices;
+}
+
+function sentenceIndexArg(args: Arguments, name: string): number {
+  const value = take(args, name);
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) {
+    fail('INVALID_ARGUMENT', '--' + name + ' 必须是非负整数句段序号');
+  }
+  return Number(value);
+}
+
 function checked<T>(args: Arguments, operation: () => T): T {
   if (args.options.size) {
     fail('INVALID_ARGUMENT', '未知参数: ' + [...args.options.keys()].join(', '));
@@ -73,6 +94,10 @@ function help(): string {
     'show --id 编号',
     'revise --id 编号 --version 当前版本 --input 文案 JSON',
     'review --id 编号 --version 当前版本 --fingerprint 报告指纹',
+    'confirm-alignment --id 编号 --version 当前版本 --fingerprint 报告指纹 --source 原句序号(逗号分隔) --target 译句序号(逗号分隔) --reviewer 姓名 --reason 理由',
+    'withdraw-alignment --id 编号 --version 当前版本 --fingerprint 报告指纹 --source 原句序号 --target 译句序号 --reviewer 姓名 --reason 理由',
+    'find-pair --id 编号 [--source 原句序号] [--target 译句序号]',
+    'revision --id 编号 --version 历史版本',
     'accept-warning --id 编号 --version 当前版本 --fingerprint 报告指纹 --finding 问题编号 --reviewer 姓名 --reason 理由',
     'publish --id 编号 --version 当前版本 --fingerprint 报告指纹 --reviewer 姓名',
     'published --id 编号 [--version 历史版本]',
@@ -93,6 +118,7 @@ function demo(corpus: string): object {
     const service = new Workflow(new Store(statePath), analyzer);
     const broken = parseCaption(read(join(corpus, 'incorrect.json')));
     const corrected = parseCaption(read(join(corpus, 'correct.json')));
+    const reordered = parseCaption(read(join(corpus, 'reordered.json')));
     const created = service.create('sample', broken);
     const bad = created.revision.report.findings;
     assert.ok(bad.some(finding => finding.code === 'quantity-changed'));
@@ -124,6 +150,78 @@ function demo(corpus: string): object {
       fingerprint,
       reviewer: '示例复核人',
     });
+
+    // 排版重排文案：运输说明整体前移，产品规格后置，自动对齐必须跨越位置。
+    const moved = service.create('moved', reordered);
+    const movedPairs = moved.revision.report.alignment.pairs;
+    assert.ok(movedPairs.some(pair => pair.reordered && pair.source[0] === 2 && pair.target[0] === 0));
+    assert.equal(moved.revision.report.findings.filter(f => f.severity === 'blocking').length, 0);
+    const movedFp = moved.revision.report.fingerprint;
+    service.requestReview('moved', 1, movedFp);
+    const target = movedPairs.find(pair => pair.reordered && pair.source[0] === 2)!;
+    const confirmed = service.confirmAlignment('moved', {
+      version: 1,
+      fingerprint: movedFp,
+      source: target.source,
+      target: target.target,
+      reviewer: '示例复核人',
+      reason: '运输说明虽前移，语义仍对应原文末句',
+    });
+    const locked = confirmed.revision.report.alignment.pairs.find(pair => pair.status === 'confirmed');
+    assert.ok(locked && locked.source[0] === 2 && locked.target[0] === 0);
+    // 争用同一句段的第二次确认必须被拒绝，位置不能被重复消费。
+    assert.throws(
+      () => service.confirmAlignment('moved', {
+        version: 1,
+        fingerprint: confirmed.revision.report.fingerprint,
+        source: [0],
+        target: target.target,
+        reviewer: '示例复核人',
+        reason: '尝试重复消费',
+      }),
+      (error: unknown) => error instanceof DomainError && error.code === 'ALIGNMENT_CONFLICT',
+    );
+    const withdrawn = service.withdrawAlignment('moved', {
+      version: 1,
+      fingerprint: confirmed.revision.report.fingerprint,
+      source: locked.source,
+      target: locked.target,
+      reviewer: '示例复核人',
+      reason: '撤回后重新判断',
+    });
+    assert.equal(
+      withdrawn.revision.report.alignment.pairs.some(pair => pair.status === 'confirmed'),
+      false,
+    );
+    service.confirmAlignment('moved', {
+      version: 1,
+      fingerprint: withdrawn.revision.report.fingerprint,
+      source: target.source,
+      target: target.target,
+      reviewer: '示例复核人',
+      reason: '重新确认运输说明对应',
+    });
+    for (const warning of withdrawn.revision.report.findings.filter(f => f.severity === 'warning')) {
+      service.acceptWarning('moved', {
+        version: 1,
+        fingerprint: service.get('moved').revision.report.fingerprint,
+        findingId: warning.id,
+        reviewer: '示例复核人',
+        reason: '重排后语义一致',
+      });
+    }
+    service.publish('moved', {
+      version: 1,
+      fingerprint: service.get('moved').revision.report.fingerprint,
+      reviewer: '示例复核人',
+    });
+    // 新版本不继承旧确认；旧版本确认仍可按历史版本查询。
+    const republished = service.revise('moved', 1, reordered);
+    assert.equal(republished.revision.alignments.length, 0);
+    const historical = service.revision('moved', 1);
+    assert.equal(historical.alignments.length, 1);
+    assert.equal(historical.alignments[0].source[0], 2);
+
     const restored = new Workflow(new Store(statePath), analyzer);
     assert.deepEqual(restored.published('sample'), publication);
     assert.equal(restored.get('sample').history[0].caption.targetText, broken.targetText);
@@ -135,6 +233,12 @@ function demo(corpus: string): object {
     return {
       blockedBeforeCorrection: bad.map(item => item.code),
       published: publication,
+      reorderedAlignment: movedPairs.map(pair => ({
+        source: pair.source,
+        target: pair.target,
+        reordered: pair.reordered,
+        status: pair.status,
+      })),
       historicalVersion: comparison.before.version,
       removedFindings: comparison.removed.map(item => item.code),
       export: csv,
@@ -195,6 +299,52 @@ export function run(raw: string[]): unknown {
         version, fingerprint, findingId, reviewer, reason,
       })));
     }
+    case 'confirm-alignment': {
+      const id = take(args, 'id');
+      const version = numberArg(args, 'version');
+      const fingerprint = take(args, 'fingerprint');
+      const source = indexListArg(args, 'source');
+      const target = indexListArg(args, 'target');
+      const reviewer = take(args, 'reviewer');
+      const reason = take(args, 'reason');
+      return checked(args, () => reviewView(workflow.confirmAlignment(id, {
+        version, fingerprint, source, target, reviewer, reason,
+      })));
+    }
+    case 'withdraw-alignment': {
+      const id = take(args, 'id');
+      const version = numberArg(args, 'version');
+      const fingerprint = take(args, 'fingerprint');
+      const source = indexListArg(args, 'source');
+      const target = indexListArg(args, 'target');
+      const reviewer = take(args, 'reviewer');
+      const reason = take(args, 'reason');
+      return checked(args, () => reviewView(workflow.withdrawAlignment(id, {
+        version, fingerprint, source, target, reviewer, reason,
+      })));
+    }
+    case 'find-pair': {
+      const id = take(args, 'id');
+      const hasSource = args.options.has('source');
+      const hasTarget = args.options.has('target');
+      const source = hasSource ? sentenceIndexArg(args, 'source') : undefined;
+      const target = hasTarget ? sentenceIndexArg(args, 'target') : undefined;
+      return checked(args, () => {
+        const lookup = pairLookup(workflow.get(id));
+        const pairIdValue = source !== undefined
+          ? lookup.bySource[source]
+          : target !== undefined ? lookup.byTarget[target] : undefined;
+        if (pairIdValue === undefined) {
+          fail('NOT_FOUND', '该句段没有对应组（请检查序号与侧别）');
+        }
+        return lookup.pairs.find(pair => pair.id === pairIdValue);
+      });
+    }
+    case 'revision': {
+      const id = take(args, 'id');
+      const version = numberArg(args, 'version');
+      return checked(args, () => workflow.revision(id, version));
+    }
     case 'publish': {
       const id = take(args, 'id');
       const version = numberArg(args, 'version');
@@ -206,8 +356,7 @@ export function run(raw: string[]): unknown {
       const id = take(args, 'id');
       const version = args.options.has('version') ? numberArg(args, 'version') : undefined;
       return checked(args, () => workflow.published(id, version));
-    }
-    case 'compare': {
+    }    case 'compare': {
       const id = take(args, 'id');
       const before = numberArg(args, 'from');
       const after = numberArg(args, 'to');
